@@ -179,6 +179,15 @@ def _tags_list(tags):
 
 def send_ntfy(title, body, priority=5, tags=None):
     """通道2：本地 ntfy 服务（JSON 发布，中文标题/正文不需转义）"""
+    # cfz-nextcloud-direct: same-source outbox, independent of existing ntfy delivery.
+    try:
+        import sys as _nc_sys
+        if "/opt/cfz-nextcloud-push" not in _nc_sys.path:
+            _nc_sys.path.insert(0, "/opt/cfz-nextcloud-push")
+        from direct_push import enqueue as _nc_enqueue
+        _nc_enqueue(title, body, source='news-direct')
+    except Exception as _nc_exc:
+        print("nextcloud_direct hook_error=" + type(_nc_exc).__name__, flush=True)
     payload = {
         'topic': NTFY_TOPIC,
         'title': title,
@@ -243,6 +252,15 @@ def send_bark_direct(title, body, level='timeSensitive', group=None):
 
 def send_ntfy_public(title, body, priority=5, tags=None):
     """通道4：直连公网 ntfy.sh 兜底"""
+    # cfz-nextcloud-direct: same-source outbox, independent of existing ntfy delivery.
+    try:
+        import sys as _nc_sys
+        if "/opt/cfz-nextcloud-push" not in _nc_sys.path:
+            _nc_sys.path.insert(0, "/opt/cfz-nextcloud-push")
+        from direct_push import enqueue as _nc_enqueue
+        _nc_enqueue(title, body, source='news-direct')
+    except Exception as _nc_exc:
+        print("nextcloud_direct hook_error=" + type(_nc_exc).__name__, flush=True)
     payload = {
         'topic': NTFY_TOPIC,
         'title': title,

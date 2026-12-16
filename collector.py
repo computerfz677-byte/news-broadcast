@@ -32,6 +32,17 @@ UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 NOT_BEFORE_HOUR = 19
 NOT_BEFORE_MIN = 10
 
+# 失败告警阈值时间：央视网当日栏目页通常在 21:00 场次播出后陆续上线，
+# 19:20~21:00 抓不到属于「尚未上线」的正常等待，不应判为故障。
+# 只有到达该时点仍然抓不到，才发失败告警。
+ALERT_AFTER_HOUR = int(os.environ.get('NEWS_ALERT_AFTER_HOUR', '23'))
+ALERT_AFTER_MIN = int(os.environ.get('NEWS_ALERT_AFTER_MIN', '45'))
+
+# 央视网栏目 API（栏目 id 固定为《新闻联播》）
+CCTV_API = ('https://api.cntv.cn/NewVideo/getVideoListByColumn'
+            '?id=TOPC1451528971114112&n=30&sort=desc&p=1&mode=0&serviceId=tvcctv')
+CCTV_INDEX_URL = 'https://tv.cctv.com/lm/xwlb/index.shtml'
+
 WEEKDAY_CN = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
 
@@ -104,22 +115,8 @@ def strip_html(fragment):
 
 
 # ------------------------------------------------------- 第一步: 抓当日条目
-def fetch_day_items(date_str):
-    """date_str: 'YYYYMMDD'。返回 [(title, url, content_text), ...]"""
-    y, m, d = date_str[:4], date_str[4:6], date_str[6:8]
-
-    # 1) 栏目日合集页
-    day_url = 'https://tv.cctv.com/lm/xwlb/day/%s.shtml' % date_str
-    page, _ = http_get(day_url)
-    if not page:
-        # 回退：整期节目页目录
-        log('  日合集页失败，尝试整期节目页')
-        page, _ = http_get('https://tv.cctv.com/%s/%s/%s/' % (y, m, d))
-
-    if not page:
-        return []
-
-    # 抽取条目链接（同一日期的 VIDE...shtml）
+def _extract_links(page, y, m, d):
+    """从页面文本中抽取该日期的 VIDE 条目链接。"""
     # 注意：VIDE 尾缀是「两位年+月日」，如 VIDE...261114，不是 20261114
     link_re = re.compile(
         r'https://tv\.cctv\.com/%s/%s/%s/(VIDE[A-Za-z0-9]+)\.shtml' % (y, m, d))
@@ -130,9 +127,58 @@ def fetch_day_items(date_str):
         if u not in seen:
             seen.add(u)
             urls.append(u)
+    return urls
+
+
+def _fetch_api_items(date_str):
+    """兜底源 2：央视网栏目 API。返回 [(title, url, brief), ...]
+    API 的 brief 字段是「本期节目主要内容」概要，可直接作为降级素材。"""
+    page, _ = http_get(CCTV_API)
+    if not page:
+        return []
+    try:
+        data = json.loads(page)
+    except Exception as e:
+        log('  API 响应解析失败: %s' % str(e)[:120])
+        return []
+    lst = (data.get('data') or {}).get('list') or []
+    out = []
+    for it in lst:
+        url = it.get('url') or ''
+        title = it.get('title') or ''
+        if date_str not in title and date_str not in url:
+            continue
+        brief = (it.get('brief') or '').strip()
+        if len(brief) < 40:
+            continue
+        out.append((title, url, brief))
+    if out:
+        log('  API 兜底命中 %d 条' % len(out))
+    return out
+
+
+def fetch_day_items(date_str):
+    """date_str: 'YYYYMMDD'。返回 [(title, url, content_text), ...]
+    三层抓取源：栏目日合集页 -> 栏目索引页 -> 央视网栏目 API。"""
+    y, m, d = date_str[:4], date_str[4:6], date_str[6:8]
+
+    # 1) 栏目日合集页（首选，条目最全）
+    day_url = 'https://tv.cctv.com/lm/xwlb/day/%s.shtml' % date_str
+    page, _ = http_get(day_url)
+    urls = _extract_links(page or '', y, m, d)
 
     if not urls:
-        log('  未从合集页提取到条目链接')
+        # 2) 回退：栏目索引页（当日合集页未上线时，索引页可能已挂当日条目）
+        log('  日合集页无当日条目，尝试栏目索引页')
+        page, _ = http_get(CCTV_INDEX_URL)
+        urls = _extract_links(page or '', y, m, d)
+
+    if not urls:
+        # 3) 回退：央视网栏目 API
+        log('  索引页无当日条目，尝试栏目 API')
+        api_items = _fetch_api_items(date_str)
+        if api_items:
+            return api_items
         return []
 
     log('  提取到 %d 个条目链接，开始抓正文' % len(urls))
@@ -162,6 +208,13 @@ def fetch_day_items(date_str):
         items.append((title, u, text))
         log('    [%d/%d] %s (%d字)' % (i, len(urls), title[:36], len(text)))
         time.sleep(0.4)
+
+    if not items:
+        # 正文全取空时，最后再试一次 API 概要
+        log('  条目正文均取空，尝试 API 概要兜底')
+        api_items = _fetch_api_items(date_str)
+        if api_items:
+            return api_items
 
     return items
 
@@ -423,7 +476,17 @@ def run(date_str=None, force=False):
     log('[1/3] 抓取央视网当日条目…')
     items = fetch_day_items(date_str)
     if not items:
-        log('未抓取到任何条目（当日可能尚未播出）')
+        # 区分「央视网当日栏目尚未上线」与「真失败」：
+        # 前者在 ALERT_AFTER 之前属于正常等待，只记日志不告警。
+        now2 = datetime.datetime.now()
+        threshold = now2.replace(hour=ALERT_AFTER_HOUR, minute=ALERT_AFTER_MIN,
+                                 second=0, microsecond=0)
+        if is_today and now2 < threshold:
+            log('未抓取到任何条目（央视网尚未上线，%02d:%02d 前不告警，等待下一窗口重试）'
+                % (ALERT_AFTER_HOUR, ALERT_AFTER_MIN))
+            return 0
+        log('未抓取到任何条目（已过 %02d:%02d 判定阈值，视为失败）'
+            % (ALERT_AFTER_HOUR, ALERT_AFTER_MIN))
         _alert(date_str, '央视网未抓取到任何条目')
         return 1
     log('  共 %d 条，合计 %d 字' % (

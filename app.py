@@ -35,11 +35,32 @@ def resource(rel):
     return os.path.join(base, rel)
 
 DATA_DIR = os.environ.get('NEWS_DATA_DIR') or app_dir()   # 桌面\新闻联播
-SOURCE_DIR = r'C:\Users\CFZ\WorkBuddy\Claw\新闻联播'   # 定时任务产出目录
+SOURCE_DIR = os.environ.get('NEWS_SOURCE_DIR') or DATA_DIR   # 定时任务产出目录（服务器端=数据目录，同源免同步）
 CONFIG_PATH = os.path.join(DATA_DIR, '看板配置.json')
 LOG_PATH = os.path.join(DATA_DIR, '看板运行日志.txt')
 PORT_START = 8765
 SYNC_INTERVAL = 60      # 秒
+
+# ---- 公众号个股跟踪分支（/gzh/）：HTML 由本机同步，行情由服务器经 tushare 自拉 ----
+GZH_DIR = os.environ.get('NEWS_GZH_DIR') or os.path.join(app_dir(), 'web', 'gzh')
+GZH_ASSETS = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.webp': 'image/webp',
+    '.ico': 'image/x-icon',
+    '.md': 'text/markdown; charset=utf-8',
+}
+try:
+    import gzh_quotes
+except Exception:
+    gzh_quotes = None
 
 DEFAULT_CONFIG = {
     "source_dir": SOURCE_DIR,
@@ -257,7 +278,8 @@ def fetch_kline(code):
     pref = market_prefix(code)
     start = '2026-01-01'
     end = datetime.now().strftime('%Y-%m-%d')
-    url = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,day,%s,%s,400,qfq' % (pref, start, end)
+    # fqkline/get 被腾讯 WAF 拦截(501)，改用 kline/kline 不复权接口(结构兼容，收盘价同在 index 2)
+    url = 'https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param=%s,day,%s,%s,400' % (pref, start, end)
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -539,6 +561,14 @@ class Handler(BaseHTTPRequestHandler):
                 files = scan_files()
                 cfg = load_config()
                 today = datetime.now().strftime('%Y-%m-%d')
+                # 云端 source_dir=data_dir 同源免同步，last_sync 恒为空；
+                # 回退用最新简报落盘时间，前端「最近采集」才有真实语义。
+                _last = _state['last_sync']
+                if not _last and files:
+                    _newest = os.path.join(DATA_DIR, files[0]['name'])
+                    if os.path.exists(_newest):
+                        _last = datetime.fromtimestamp(
+                            os.path.getmtime(_newest)).strftime('%Y-%m-%d %H:%M:%S')
                 self._json({
                     'total_files': len(files),
                     'total_stocks': len(build_stocks(with_perf=False)),
@@ -546,13 +576,62 @@ class Handler(BaseHTTPRequestHandler):
                     'date_max': files[0]['date'] if files else '',
                     'today': today,
                     'today_ready': any(f['date'] == today for f in files),
-                    'last_sync': _state['last_sync'],
+                    'last_sync': _last,
                     'sync_result': _state['sync_result'],
                     'source_dir': cfg.get('source_dir'),
                     'data_dir': DATA_DIR,
                     'autostart': get_autostart(),
                     'port': _state['port'],
                 })
+                return
+            # ---------------- 公众号个股跟踪分支（/gzh/）----------------
+            if p == '/gzh':
+                self.send_response(302)
+                self.send_header('Location', '/gzh/')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if p in ('/gzh/', '/gzh/index.html'):
+                ipath = os.path.join(GZH_DIR, 'index.html')
+                if not os.path.isfile(ipath):
+                    self._send(404, '公众号跟踪分支尚未同步', 'text/plain; charset=utf-8')
+                    return
+                with io.open(ipath, 'r', encoding='utf-8', errors='replace') as f:
+                    html = f.read()
+                inject = ('<script src="/gzh/_cloud_quote.js"></script>\n</body>')
+                if '</body>' in html:
+                    html = html.replace('</body>', inject, 1)
+                else:
+                    html += inject
+                self._send(200, html, 'text/html; charset=utf-8')
+                return
+            if p.startswith('/gzh/'):
+                rel = unquote(p[len('/gzh/'):])
+                if not rel or '/' in rel or '\\' in rel or '..' in rel or rel.startswith('.'):
+                    self._send(404, 'not found', 'text/plain; charset=utf-8')
+                    return
+                ext = os.path.splitext(rel)[1].lower()
+                ctype = GZH_ASSETS.get(ext)
+                if not ctype:
+                    self._send(404, 'not found', 'text/plain; charset=utf-8')
+                    return
+                fp = os.path.join(GZH_DIR, rel)
+                if not os.path.isfile(fp):
+                    self._send(404, 'not found', 'text/plain; charset=utf-8')
+                    return
+                with io.open(fp, 'rb') as f:
+                    body = f.read()
+                self._send(200, body, ctype)
+                return
+            if p == '/api/gzh/quotes':
+                if gzh_quotes is None:
+                    self._json({'error': 'gzh_quotes module unavailable', 'rows': {}})
+                    return
+                gzh_quotes.ensure_loaded()
+                if not gzh_quotes._state.get('closes'):
+                    threading.Thread(target=gzh_quotes.refresh, kwargs={'force': True},
+                                     daemon=True).start()
+                self._json(gzh_quotes.snapshot())
                 return
             self._send(404, 'not found', 'text/plain; charset=utf-8')
         except Exception as e:
@@ -622,16 +701,42 @@ LOCK_PATH = os.path.join(DATA_DIR, '.看板端口.lock')
 
 
 def pick_port():
+    """端口选择：优先 NEWS_PORT 强制指定（云端 nginx 反代需要固定端口）
+    探测 socket 必须设 SO_REUSEADDR，否则旧进程退出后的 TIME_WAIT 会让
+    bind 失败(EADDRINUSE)从而错误回退到其它端口。
+    强制端口不可用时重试等待（重启期间旧进程尚未完全退出），
+    最多等 30s；仍失败才回退，并在日志中明确告警。"""
     import socket
-    for p in range(PORT_START, PORT_START + 20):
+
+    def _try(p):
         s = socket.socket()
         try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(('127.0.0.1', p))
-            s.close()
-            return p
+            return True
         except Exception:
-            s.close()
-            continue
+            return False
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    forced = os.environ.get('NEWS_PORT')
+    if forced:
+        try:
+            p = int(forced)
+        except Exception:
+            p = None
+        if p:
+            for i in range(15):
+                if _try(p):
+                    return p
+                time.sleep(2)
+            log('forced port %s still unavailable after 30s, fallback' % p)
+    for p in range(PORT_START, PORT_START + 20):
+        if _try(p):
+            return p
     return PORT_START
 
 
@@ -666,6 +771,8 @@ def main():
     _state['server'] = srv
     url = 'http://127.0.0.1:%d/' % port
     threading.Thread(target=sync_worker, daemon=True).start()
+    if gzh_quotes is not None:
+        threading.Thread(target=gzh_quotes.refresh_worker, daemon=True).start()
     if not os.environ.get('NEWS_NO_BROWSER'):
         threading.Thread(target=lambda: (time.sleep(0.8), webbrowser.open(url)), daemon=True).start()
     log('serving %s' % url)

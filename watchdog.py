@@ -31,8 +31,13 @@ LOG_DIR = os.environ.get('NEWS_LOG_DIR', '/opt/news-broadcast/logs')
 PORT = int(os.environ.get('NEWS_PORT', '8765'))
 NOT_BEFORE_HOUR = 19
 NOT_BEFORE_MIN = 10
+# 今日简报「判定缺失」的时间点：央视网当日栏目页通常在 21:00 场次后上线，
+# 19:10 就判缺失会连续误报。此处与 collector 的失败判定阈值保持一致。
+MISSING_JUDGE_HOUR = int(os.environ.get('NEWS_ALERT_AFTER_HOUR', '23'))
+MISSING_JUDGE_MIN = int(os.environ.get('NEWS_ALERT_AFTER_MIN', '45'))
 CHECK_RECENT = 5          # 连续检查最近 5 期
-CACHE_MAX_AGE_H = 26      # 行情缓存最大允许陈旧小时数
+CACHE_MAX_AGE_H = 26      # mtime 兜底阈值
+CACHE_MAX_LAG_DAYS = 4   # 行情数据允许滞后的自然日（覆盖周末+小长假）
 
 
 def log(msg):
@@ -60,7 +65,10 @@ def existing_dates():
 
 
 def check_today(have):
-    """今日简报是否已生成（未到播出时间不算问题）"""
+    """今日简报是否已生成。
+    19:10 之前不检查；19:10 ~ 判定时点之间只观察不判缺失（央视网尚未上线）；
+    判定时点之后仍无，才算真缺失。
+    注意：新闻联播周末照播（数据目录中周末同样有简报），故不做周末跳过。"""
     now = datetime.datetime.now()
     cutoff = now.replace(hour=NOT_BEFORE_HOUR, minute=NOT_BEFORE_MIN,
                          second=0, microsecond=0)
@@ -68,25 +76,25 @@ def check_today(have):
         log('未到 %02d:%02d，跳过今日检查' % (NOT_BEFORE_HOUR, NOT_BEFORE_MIN))
         return []
     today = now.date()
-    # 周末/节假日央视不播，无简报属正常
-    if today.weekday() >= 5:
-        log('今日为周末，跳过今日检查')
-        return []
     if today in have:
+        return []
+    judge = now.replace(hour=MISSING_JUDGE_HOUR, minute=MISSING_JUDGE_MIN,
+                        second=0, microsecond=0)
+    if now < judge:
+        log('今日（%s）暂未生成，尚未到判定时点 %02d:%02d，仅观察不告警'
+            % (today.isoformat(), MISSING_JUDGE_HOUR, MISSING_JUDGE_MIN))
         return []
     return ['今日（%s）简报缺失' % today.isoformat()]
 
 
 def check_continuity(have):
-    """最近 N 期是否连续缺失"""
+    """最近 N 期是否连续缺失（新闻联播周末照播，不排除周末）"""
     problems = []
     if not have:
         return ['数据目录为空，无任何简报']
     latest = max(have)
     for i in range(1, CHECK_RECENT + 1):
         d = latest - datetime.timedelta(days=i)
-        if d.weekday() >= 5:
-            continue
         if d not in have:
             problems.append('%s 简报缺失' % d.isoformat())
     return problems
@@ -102,16 +110,47 @@ def check_service():
         return ['看板服务 127.0.0.1:%d 不可达: %s' % (PORT, type(e).__name__)]
 
 
+def _last_trade_day(d):
+    """从 d 往前找最近的工作日（周一~周五），粗略近似交易日。"""
+    x = d
+    while x.weekday() >= 5:
+        x -= datetime.timedelta(days=1)
+    return x.date()
+
+
 def check_cache():
-    """行情缓存新鲜度"""
+    """行情缓存新鲜度：按缓存内行情数据的最新交易日判定，休市期不误报。"""
     cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.price_cache')
     cands = glob.glob(os.path.join(cache_dir, '*.json'))
     if not cands:
         return ['行情缓存文件缺失 (%s)' % cache_dir]
-    newest = max(os.path.getmtime(p) for p in cands)
-    age_h = (time.time() - newest) / 3600.0
-    if age_h > CACHE_MAX_AGE_H:
-        return ['行情缓存陈旧 %.1f 小时（阈值 %d 小时）' % (age_h, CACHE_MAX_AGE_H)]
+    data_last = None
+    try:
+        newest_file = max(cands, key=os.path.getmtime)
+        with open(newest_file, encoding='utf-8') as f:
+            d = json.load(f)
+        for v in d.values():
+            if isinstance(v, dict) and v:
+                mx = max(v.keys())
+                if data_last is None or mx > data_last:
+                    data_last = mx
+    except Exception as e:
+        log('check_cache read fail: %s' % e)
+        data_last = None
+    if not data_last:
+        newest = max(os.path.getmtime(p) for p in cands)
+        age_h = (time.time() - newest) / 3600.0
+        if age_h > CACHE_MAX_AGE_H:
+            return ['行情缓存陈旧 %.1f 小时（阈值 %d 小时）' % (age_h, CACHE_MAX_AGE_H)]
+        return []
+    try:
+        last = datetime.datetime.strptime(data_last, '%Y-%m-%d').date()
+    except Exception:
+        return ['行情缓存日期格式异常: %s' % data_last]
+    expect = _last_trade_day(datetime.datetime.now())
+    lag = (expect - last).days
+    if lag > CACHE_MAX_LAG_DAYS:
+        return ['行情缓存数据滞后 %d 天（最新 %s，期望 %s，阈值 %d 天）' % (lag, data_last, expect.isoformat(), CACHE_MAX_LAG_DAYS)]
     return []
 
 
