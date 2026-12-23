@@ -12,7 +12,7 @@ Group=ubuntu
 WorkingDirectory=/opt/news-broadcast
 Environment=NEWS_DATA_DIR=/opt/news-broadcast/data
 Environment=NEWS_LOG_DIR=/opt/news-broadcast/logs
-Environment=NEWS_LLM_ENV=/home/ubuntu/daily_stock_analysis/.env
+Environment=NEWS_LLM_ENV=/opt/news-broadcast/llm.env
 # 告警通道（复用本机 bark-gateway + 自建 ntfy）
 Environment=NEWS_GATEWAY_URL=http://127.0.0.1:8091
 Environment=NEWS_NTFY_SERVER=http://127.0.0.1:8092
